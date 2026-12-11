@@ -17,6 +17,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+floo = [
+	"floo-sandbox>=0.2",
+]
 dev = [
 	"mypy>=1.18.2",
 	"pytest>=9.0.1",
