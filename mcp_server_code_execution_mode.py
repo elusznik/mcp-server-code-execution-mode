@@ -1949,8 +1949,330 @@ class RootlessContainerSandbox:
         return "\n".join(filtered_lines).strip("\n")
 
 
+def _memory_mib(limit: str) -> Optional[int]:
+    """Parse a docker-style memory limit (``512m``, ``1g``) into MiB."""
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([bkmg]?)\s*", limit.lower())
+    if not match:
+        return None
+    value = float(match.group(1))
+    factor = {"": 1 / (1024 * 1024), "b": 1 / (1024 * 1024), "k": 1 / 1024, "m": 1, "g": 1024}
+    return max(1, round(value * factor[match.group(2)]))
+
+
+class FlooSandbox(RootlessContainerSandbox):
+    """Execute Python code in a remote Floo sandbox instead of a local container.
+
+    Selected with ``MCP_BRIDGE_RUNTIME=floo``. The same rendered entrypoint and
+    JSON stdin/stdout protocol as the Podman/Docker backend run inside a Floo
+    sandbox (https://getfloo.com) via the ``floo-sandbox`` Python SDK, so no
+    local container runtime is needed. Requires ``FLOO_KEY`` (or the SDK's own
+    ``FLOO_API_KEY``) in the environment; ``FLOO_ORG_ID`` is passed through by
+    the SDK for a person's key. The sandbox is created with networking blocked,
+    matching the local backend's ``--network none``.
+
+    The host ``/projects`` volume cannot be mounted remotely, so
+    ``user_tools.py`` and ``memory/*.json`` are synced into the sandbox before
+    the entrypoint starts and back to the host after each execution (deletions
+    are not propagated).
+    """
+
+    def __init__(
+        self,
+        *,
+        image: str = DEFAULT_IMAGE,
+        memory_limit: str = DEFAULT_MEMORY,
+        pids_limit: int = DEFAULT_PIDS,
+        cpu_limit: Optional[str] = DEFAULT_CPUS,
+        runtime_idle_timeout: int = DEFAULT_RUNTIME_IDLE_TIMEOUT,
+    ) -> None:
+        self.runtime = "floo"
+        self.image = image
+        self.memory_limit = memory_limit
+        self.pids_limit = pids_limit
+        self.cpu_limit = cpu_limit
+        self._runtime_check_lock = asyncio.Lock()
+        self.runtime_idle_timeout = max(0, runtime_idle_timeout)
+        self._shutdown_task: Optional[asyncio.Task[None]] = None
+        self._share_lock = asyncio.Lock()
+        self._shared_paths: set[str] = set()
+        self._process: Optional[asyncio.subprocess.Process] = None
+        self._sandbox: Any = None
+        self._floo_process: Any = None
+        self._stderr_task: Optional[asyncio.Task[None]] = None
+        self._stderr_buffer: List[str] = []
+        self._projects_dir: Optional[Path] = None
+
+    async def ensure_shared_directory(self, path: Path) -> None:
+        # Nothing to share with a remote sandbox; /projects is synced instead.
+        path.expanduser().mkdir(parents=True, exist_ok=True)
+
+    def _load_sdk(self) -> Any:
+        if not (os.environ.get("FLOO_API_KEY") or os.environ.get("FLOO_KEY")):
+            raise SandboxError(
+                "MCP_BRIDGE_RUNTIME=floo requires a Floo API key: set FLOO_KEY "
+                "(or FLOO_API_KEY) in the bridge environment."
+            )
+        if os.environ.get("FLOO_KEY") and not os.environ.get("FLOO_API_KEY"):
+            # The floo-sandbox SDK reads FLOO_API_KEY.
+            os.environ["FLOO_API_KEY"] = os.environ["FLOO_KEY"]
+        try:
+            import floo_sandbox
+        except ImportError as exc:
+            raise SandboxError(
+                "MCP_BRIDGE_RUNTIME=floo requires the floo-sandbox package: "
+                "pip install floo-sandbox (or install this project with the "
+                "'floo' extra)."
+            ) from exc
+        return floo_sandbox
+
+    @staticmethod
+    def _projects_host_dir(volume_mounts: Optional[Sequence[str]]) -> Optional[Path]:
+        for mount in volume_mounts or ():
+            host, sep, target = mount.rpartition(":")
+            # Mounts are "host:/projects:rw"; strip the mode suffix first.
+            if target in {"rw", "ro"}:
+                host, sep, target = host.rpartition(":")
+            if sep and target == "/projects" and host:
+                return Path(host)
+        return None
+
+    async def _sync_projects_to_sandbox(self) -> None:
+        if self._sandbox is None or self._projects_dir is None:
+            return
+        filesystem = self._sandbox.filesystem
+        try:
+            await filesystem.make_directory.aio("/projects/memory")
+            user_tools = self._projects_dir / "user_tools.py"
+            if user_tools.is_file():
+                await filesystem.write_text.aio(
+                    user_tools.read_text(), "/projects/user_tools.py"
+                )
+            memory_dir = self._projects_dir / "memory"
+            if memory_dir.is_dir():
+                for memory_file in sorted(memory_dir.glob("*.json")):
+                    await filesystem.write_text.aio(
+                        memory_file.read_text(), f"/projects/memory/{memory_file.name}"
+                    )
+        except Exception:
+            logger.debug("Failed to sync /projects into Floo sandbox", exc_info=True)
+
+    async def _sync_projects_from_sandbox(self) -> None:
+        if self._sandbox is None or self._projects_dir is None:
+            return
+        filesystem = self._sandbox.filesystem
+        try:
+            self._projects_dir.mkdir(parents=True, exist_ok=True)
+            with suppress(Exception):
+                (self._projects_dir / "user_tools.py").write_text(
+                    await filesystem.read_text.aio("/projects/user_tools.py")
+                )
+            with suppress(Exception):
+                entries = await filesystem.list_files.aio("/projects/memory")
+                memory_dir = self._projects_dir / "memory"
+                memory_dir.mkdir(parents=True, exist_ok=True)
+                for entry in entries:
+                    name = getattr(entry, "name", "")
+                    if name.endswith(".json"):
+                        with suppress(Exception):
+                            (memory_dir / name).write_text(
+                                await filesystem.read_text.aio(
+                                    f"/projects/memory/{name}"
+                                )
+                            )
+        except Exception:
+            logger.debug("Failed to sync /projects from Floo sandbox", exc_info=True)
+
+    async def _drain_stderr(self, process: Any) -> None:
+        try:
+            async for line in process.stderr:
+                self._stderr_buffer.append(line)
+        except Exception:
+            logger.debug("Floo sandbox stderr reader stopped", exc_info=True)
+
+    async def _ensure_started(  # type: ignore[override]
+        self,
+        servers_metadata: Sequence[Dict[str, object]],
+        discovered_servers: Dict[str, str],
+        container_env: Optional[Dict[str, str]],
+        volume_mounts: Optional[Sequence[str]],
+        host_dir: Path,
+    ) -> None:
+        await self._cancel_runtime_shutdown_timer()
+        if self._floo_process is not None:
+            try:
+                if await self._floo_process.poll.aio() is None:
+                    return
+            except Exception:
+                logger.debug("Floo sandbox process poll failed", exc_info=True)
+            self._floo_process = None
+
+        floo_sandbox = self._load_sdk()
+        self._projects_dir = self._projects_host_dir(volume_mounts) or self._projects_dir
+        entrypoint = self._render_entrypoint(servers_metadata, discovered_servers)
+        env = {
+            "HOME": "/workspace",
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            **(container_env or {}),
+        }
+        try:
+            if self._sandbox is None:
+                app = await floo_sandbox.App.lookup.aio(
+                    "mcp-server-code-execution-mode", create_if_missing=True
+                )
+                create_kwargs: Dict[str, Any] = {
+                    "app": app,
+                    "image": floo_sandbox.Image.from_registry(self.image),
+                    "env": env,
+                    "block_network": True,
+                    # The entrypoint is a persistent session; idle shutdown
+                    # (MCP_BRIDGE_RUNTIME_IDLE_TIMEOUT) ends it sooner.
+                    "timeout": 24 * 3600,
+                }
+                memory_mib = _memory_mib(self.memory_limit)
+                if memory_mib:
+                    create_kwargs["memory"] = memory_mib
+                if self.cpu_limit:
+                    with suppress(ValueError):
+                        create_kwargs["cpu"] = float(self.cpu_limit)
+                self._sandbox = await floo_sandbox.Sandbox.create.aio(**create_kwargs)
+            await self._sandbox.filesystem.make_directory.aio("/workspace")
+            await self._sandbox.filesystem.make_directory.aio("/ipc")
+            await self._sync_projects_to_sandbox()
+            await self._sandbox.filesystem.write_text.aio(entrypoint, "/ipc/entrypoint.py")
+            self._floo_process = await self._sandbox.exec.aio(
+                "python3",
+                "-u",
+                "/ipc/entrypoint.py",
+                workdir="/workspace",
+                env=env,
+                bufsize=1,
+            )
+        except SandboxError:
+            raise
+        except Exception as exc:
+            self._sandbox = None
+            self._floo_process = None
+            raise SandboxError(f"Failed to start Floo sandbox: {exc}") from exc
+        self._stderr_buffer = []
+        self._stderr_task = asyncio.create_task(self._drain_stderr(self._floo_process))
+
+    async def execute(  # type: ignore[override]
+        self,
+        code: str,
+        *,
+        timeout: int = DEFAULT_TIMEOUT,
+        servers_metadata: Sequence[Dict[str, object]] = (),
+        discovered_servers: Dict[str, str] = {},
+        container_env: Optional[Dict[str, str]] = None,
+        volume_mounts: Optional[Sequence[str]] = None,
+        host_dir: Optional[Path] = None,
+        rpc_handler: Optional[
+            Callable[[Dict[str, object]], Awaitable[Dict[str, object]]]
+        ] = None,
+    ) -> SandboxResult:
+        if host_dir is None:
+            raise SandboxError("Sandbox host directory is not available")
+        await self._ensure_started(
+            servers_metadata, discovered_servers, container_env, volume_mounts, host_dir
+        )
+        process = self._floo_process
+        assert process is not None
+
+        async def _send(message: Dict[str, object]) -> None:
+            process.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
+            await process.stdin.drain.aio()
+
+        try:
+            await _send({"type": "execute", "code": code})
+        except Exception as exc:
+            raise SandboxError(f"Failed to send code to sandbox: {exc}") from exc
+
+        stdout_chunks: List[str] = []
+        stderr_chunks: List[str] = []
+
+        async def _handle_stdout() -> None:
+            async for line in process.stdout:
+                try:
+                    message = json.loads(line)
+                except Exception:
+                    stderr_chunks.append(line)
+                    continue
+                msg_type = message.get("type")
+                if msg_type == "stdout":
+                    stdout_chunks.append(message.get("data", ""))
+                elif msg_type == "stderr":
+                    stderr_chunks.append(message.get("data", ""))
+                elif msg_type == "execution_done":
+                    break
+                elif msg_type == "rpc_request":
+                    if rpc_handler is None:
+                        response: Dict[str, object] = {
+                            "success": False,
+                            "error": "RPC handler unavailable",
+                        }
+                    else:
+                        try:
+                            payload = message.get("payload", {})
+                            response = await rpc_handler(
+                                payload if isinstance(payload, dict) else {}
+                            )
+                        except Exception as exc:
+                            logger.debug("RPC handler failed", exc_info=True)
+                            response = {"success": False, "error": str(exc)}
+                    reply: Dict[str, object] = {
+                        "type": "rpc_response",
+                        "id": message.get("id"),
+                        "success": response.get("success", True),
+                        "payload": response,
+                    }
+                    if not reply["success"]:
+                        reply["error"] = response.get("error", "RPC error")
+                    try:
+                        await _send(reply)
+                    except Exception:
+                        stderr_chunks.append("Failed to deliver RPC response\n")
+                        break
+                else:
+                    stderr_chunks.append(json.dumps(message, separators=(",", ":")))
+
+        try:
+            await asyncio.wait_for(asyncio.create_task(_handle_stdout()), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            await self._stop_runtime()
+            raise SandboxTimeout(
+                f"Execution timed out after {timeout}s",
+                stdout="".join(stdout_chunks),
+                stderr="".join(stderr_chunks),
+            ) from exc
+        finally:
+            stderr_chunks.extend(self._stderr_buffer)
+            self._stderr_buffer = []
+            await self._sync_projects_from_sandbox()
+            await self._schedule_runtime_shutdown()
+        return SandboxResult(True, 0, "".join(stdout_chunks), "".join(stderr_chunks))
+
+    async def _stop_runtime(self) -> None:  # type: ignore[override]
+        if self._stderr_task is not None:
+            self._stderr_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._stderr_task
+            self._stderr_task = None
+        sandbox, self._sandbox, self._floo_process = self._sandbox, None, None
+        if sandbox is not None:
+            with suppress(Exception):
+                await sandbox.terminate.aio()
+
 def detect_runtime(preferred: Optional[str] = None) -> Optional[str]:
-    """Return the first available container runtime, or None if not found."""
+    """Return the first available container runtime, or None if not found.
+
+    ``floo`` is a remote runtime, not a local binary: it is returned as-is
+    when requested and handled by :class:`FlooSandbox`.
+    """
+    requested = (preferred or DEFAULT_RUNTIME or "").strip().lower()
+    if requested == "floo":
+        return "floo"
 
     candidates: List[Optional[str]] = []
     if preferred:
@@ -2132,7 +2454,12 @@ class MCPBridge:
     """Expose the secure sandbox as an MCP tool with MCP proxying."""
 
     def __init__(self, sandbox: Optional[object] = None) -> None:
-        self.sandbox = sandbox or RootlessContainerSandbox()
+        if sandbox is not None:
+            self.sandbox = sandbox
+        elif (os.environ.get("MCP_BRIDGE_RUNTIME") or DEFAULT_RUNTIME or "").strip().lower() == "floo":
+            self.sandbox = FlooSandbox()
+        else:
+            self.sandbox = RootlessContainerSandbox()
         self.servers: Dict[str, MCPServerInfo] = {}
         self.clients: Dict[str, object] = {}
         self.loaded_servers: set[str] = set()

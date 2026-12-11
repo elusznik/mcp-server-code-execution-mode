@@ -423,7 +423,8 @@ Unlike traditional MCP servers that preload every tool definition (sometimes 30k
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MCP_BRIDGE_RUNTIME` | auto | Container runtime (podman/docker) |
+| `MCP_BRIDGE_RUNTIME` | auto | Container runtime (podman/docker), or `floo` for a remote Floo sandbox |
+| `FLOO_KEY` | - | Floo API key, required when `MCP_BRIDGE_RUNTIME=floo` (the SDK also accepts `FLOO_API_KEY`, plus `FLOO_ORG_ID` for a person's key) |
 | `MCP_BRIDGE_IMAGE` | python:3.14-slim | Container image |
 | `MCP_BRIDGE_TIMEOUT` | 30s | Default timeout |
 | `MCP_BRIDGE_MAX_TIMEOUT` | 120s | Max timeout |
@@ -435,6 +436,36 @@ Unlike traditional MCP servers that preload every tool definition (sometimes 30k
 | `MCP_BRIDGE_STATE_DIR` | `~/MCPs` | Host directory for IPC sockets and temp state |
 | `MCP_BRIDGE_OUTPUT_MODE` | `compact` | Response text format (`compact` or `toon`) |
 | `MCP_BRIDGE_LOG_LEVEL` | `INFO` | Bridge logging verbosity |
+
+### Remote Runtime: Floo
+
+Set `MCP_BRIDGE_RUNTIME=floo` to run the sandbox in [Floo](https://getfloo.com) instead of a local Podman/Docker container, so no local container runtime is needed. Install the optional SDK dependency and provide a Floo API key:
+
+```bash
+pip install "code-execution[floo]"  # or: pip install floo-sandbox
+```
+
+```json
+{
+  "mcpServers": {
+    "mcp-server-code-execution-mode": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/elusznik/mcp-server-code-execution-mode",
+        "mcp-server-code-execution-mode",
+        "run"
+      ],
+      "env": {
+        "MCP_BRIDGE_RUNTIME": "floo",
+        "FLOO_KEY": "<your Floo API key>"
+      }
+    }
+  }
+}
+```
+
+The same persistent entrypoint and MCP proxy protocol run inside the Floo sandbox, created from `MCP_BRIDGE_IMAGE` with networking blocked (matching the local backend's `--network none`) and sized from `MCP_BRIDGE_MEMORY`/`MCP_BRIDGE_CPUS`. The sandbox is terminated after `MCP_BRIDGE_RUNTIME_IDLE_TIMEOUT` seconds idle. Because the host `/projects` directory cannot be mounted remotely, `user_tools.py` and `memory/*.json` are synced into the sandbox before the entrypoint starts and back to the host after each execution; deletions are not propagated.
 
 ### Server Discovery
 
